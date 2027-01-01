@@ -359,3 +359,75 @@ def test_dump_config_logs_a_renderer_as_its_config():
     renderer = renderers.Inkling2(effort=0.5)
     dumped = dump_config(Config(renderer=renderer, model_name="m"))
     assert dumped == {"renderer": renderer.to_config(), "model_name": "m"}
+
+
+def test_dump_config_dataclass_with_non_deepcopyable_field():
+    import threading
+    from dataclasses import dataclass
+
+    @dataclass
+    class Inner:
+        lr: float
+
+    @dataclass
+    class Outer:
+        inner: Inner
+        lock: threading.Lock
+
+    dumped = dump_config(Outer(inner=Inner(lr=1e-4), lock=threading.Lock()))
+    assert dumped == {"inner": {"lr": 1e-4}, "lock": dumped["lock"]}
+    assert isinstance(dumped["lock"], threading.Lock)
+
+
+def _sample_reward_fn(x: float) -> float:
+    return x + 1.0
+
+
+def test_dump_config_functions_and_callable_objects():
+    assert dump_config(_sample_reward_fn) == f"{__name__}._sample_reward_fn"
+
+    class ConfigurableScorer:
+        def __init__(self, weight: float) -> None:
+            self.weight = weight
+
+        def __call__(self, x: float) -> float:
+            return x * self.weight
+
+    assert dump_config(ConfigurableScorer(2.5)) == {"weight": 2.5}
+
+
+def test_dump_config_functools_partial():
+    from functools import partial
+
+    def _scale(value: int, *, factor: float) -> float:
+        return value * factor
+
+    dumped = dump_config(partial(_scale, 4, factor=0.5))
+    assert dumped == {
+        "func": f"{__name__}.test_dump_config_functools_partial.<locals>._scale",
+        "args": [4],
+        "keywords": {"factor": 0.5},
+    }
+
+
+def test_dump_config_slotted_callable_and_bound_method():
+    class SlottedScorer:
+        __slots__ = ("weight",)
+
+        def __init__(self, weight: float) -> None:
+            self.weight = weight
+
+        def __call__(self, x: float) -> float:
+            return x * self.weight
+
+        def score(self, x: float) -> float:
+            return x * self.weight
+
+    scorer = SlottedScorer(2.0)
+    dumped_scorer = dump_config(scorer)
+    assert isinstance(dumped_scorer, str)
+    assert "SlottedScorer" in dumped_scorer
+
+    dumped_method = dump_config(scorer.score)
+    assert isinstance(dumped_method, str)
+    assert dumped_method.endswith(".SlottedScorer.score")

@@ -1,5 +1,6 @@
 """Simplified logging utilities for tinker-cookbook."""
 
+import inspect
 import json
 import logging
 import os
@@ -7,8 +8,9 @@ import shlex
 import sys
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
-from dataclasses import asdict, is_dataclass
+from dataclasses import fields, is_dataclass
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -53,6 +55,14 @@ except ImportError:
     trackio = None
 
 
+def _format_callable(fn: Any) -> str:
+    name = getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None)
+    if name is None:
+        return repr(fn)
+    module = getattr(fn, "__module__", None)
+    return f"{module}.{name}" if module else name
+
+
 def dump_config(config: Any) -> Any:
     """Recursively convert a configuration object to a JSON-serializable format.
 
@@ -73,22 +83,30 @@ def dump_config(config: Any) -> Any:
         # Recursively dump values to handle nested non-serializable fields
         return {k: dump_config(v) for k, v in chz.asdict(config).items()}
     elif is_dataclass(config) and not isinstance(config, type):
-        # Recursively dump values to handle nested non-serializable fields
-        return {k: dump_config(v) for k, v in asdict(config).items()}
+        # Iterate fields directly instead of dataclasses.asdict() to avoid
+        # copy.deepcopy() failing on non-serializable fields (e.g. locks or clients).
+        return {f.name: dump_config(getattr(config, f.name)) for f in fields(config)}
     elif isinstance(config, dict):
         return {k: dump_config(v) for k, v in config.items()}
     elif isinstance(config, (list, tuple)):
         return [dump_config(item) for item in config]
     elif isinstance(config, Enum):
         return config.value
+    elif isinstance(config, partial):
+        return {
+            "func": dump_config(config.func),
+            "args": [dump_config(arg) for arg in config.args],
+            "keywords": {k: dump_config(v) for k, v in (config.keywords or {}).items()},
+        }
+    elif inspect.isroutine(config) or (callable(config) and not getattr(config, "__dict__", None)):
+        # Check routines and stateless callables before __dict__, because Python
+        # functions and bound methods also have an empty __dict__.
+        return _format_callable(config)
     elif hasattr(config, "__dict__"):
         # Handle simple objects with __dict__
         return {
             k: dump_config(v) for k, v in config.__dict__.items() if not k.startswith(("_", "X_"))
         }
-    elif callable(config):
-        # For callables, return their string representation
-        return f"{config.__module__}.{config.__name__}"
     else:
         return config
 
