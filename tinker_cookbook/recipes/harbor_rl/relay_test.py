@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 import tinker
 from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.web import AppRunner
 from tml_renderers import renderers
 from tml_renderers.renderer import Renderer
 
@@ -28,6 +29,7 @@ from tinker_cookbook.recipes.harbor_rl.relay import (
     RelayKey,
     RelayPool,
     RelaySession,
+    _Entry,
     relay_pool,
 )
 from tinker_cookbook.rl.data_processing import assemble_training_data, compute_advantages
@@ -858,3 +860,130 @@ async def test_hub_session_connects_to_the_address_harbor_hub_registers(
     assert handshakes == [
         (f"/s/abc/connect?session_id={session.session_id}", "Bearer sk-harbor-test", None)
     ]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_connector_reports_relay_error_instead_of_cancelled_error(
+    fake_relay: _FakeRelay,
+) -> None:
+    session = RelaySession(_key(Mock()))
+    await session.start()
+    try:
+        connector = fake_relay.connectors[session.session_id]
+        assert session._connector is not None
+        polling_job = asyncio.create_task(session.wait(60))
+        await asyncio.sleep(0)
+
+        session._connector.cancel()
+        async with asyncio.timeout(5):
+            with pytest.raises(RelayError) as exc:
+                await polling_job
+
+        assert not isinstance(exc.value, asyncio.CancelledError)
+        assert str(exc.value) == (
+            f"Harbor relay connector for {HARBOR_URL} stopped while jobs were running"
+        )
+        assert exc.value.__cause__ is None
+        assert session.disconnected
+        assert not connector.running
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_entry_broken_and_pool_acquire_handle_cancelled_startup_task(
+    fake_relay: _FakeRelay,
+) -> None:
+    key = _key(Mock())
+    cancelled_start = asyncio.create_task(asyncio.sleep(10))
+    await asyncio.sleep(0)
+    cancelled_start.cancel()
+    await asyncio.gather(cancelled_start, return_exceptions=True)
+
+    stale_entry = _Entry(session=RelaySession(key), started=cancelled_start)
+    assert stale_entry.broken is True
+
+    # Even if a cancelled startup entry is still in the pool when the next group arrives,
+    # acquire() treats it as broken and starts a healthy replacement session.
+    pool = RelayPool()
+    pool._entries[key] = stale_entry
+    async with pool.acquire(key) as session:
+        assert session is not stale_entry.session
+        assert fake_relay.connectors[session.session_id].running
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_during_pool_close_still_completes_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_relay: _FakeRelay,
+) -> None:
+    close_entered = asyncio.Event()
+    allow_close_finish = asyncio.Event()
+    orig_close = RelaySession.close
+
+    async def slow_close(self: RelaySession) -> None:
+        close_entered.set()
+        await allow_close_finish.wait()
+        await orig_close(self)
+
+    monkeypatch.setattr(RelaySession, "close", slow_close)
+
+    pool, key, entered = RelayPool(), _key(Mock()), asyncio.Event()
+
+    async def holder() -> None:
+        async with pool.acquire(key):
+            entered.set()
+            await asyncio.sleep(10)
+
+    task = asyncio.create_task(holder())
+    await entered.wait()
+    (connector,) = fake_relay.connectors.values()
+    assert connector.running
+
+    # First cancel enters acquire()'s finally block; second cancel arrives mid-close.
+    task.cancel()
+    await asyncio.wait_for(close_entered.wait(), timeout=5)
+    task.cancel()
+    allow_close_finish.set()
+
+    async with asyncio.timeout(5):
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert not connector.running
+    assert not await _accepts_connections(connector.proxy_url)
+    assert pool._entries == {}
+
+
+@pytest.mark.asyncio
+async def test_cancelling_session_close_still_cleans_up_connector_and_proxy(
+    fake_relay: _FakeRelay,
+) -> None:
+    session = RelaySession(_key(Mock()))
+    await session.start()
+    connector = fake_relay.connectors[session.session_id]
+    assert session._runner is not None
+    orig_runner = session._runner
+
+    cleanup_entered = asyncio.Event()
+    allow_cleanup_finish = asyncio.Event()
+
+    class _SlowRunner:
+        async def cleanup(self) -> None:
+            cleanup_entered.set()
+            await allow_cleanup_finish.wait()
+            await orig_runner.cleanup()
+
+    session._runner = cast(AppRunner, _SlowRunner())
+
+    close_task = asyncio.create_task(session.close())
+    await asyncio.wait_for(cleanup_entered.wait(), timeout=5)
+    close_task.cancel()
+    allow_cleanup_finish.set()
+
+    async with asyncio.timeout(5):
+        with pytest.raises(asyncio.CancelledError):
+            await close_task
+
+    assert not connector.running
+    assert not await _accepts_connections(connector.proxy_url)

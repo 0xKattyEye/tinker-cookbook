@@ -11,10 +11,10 @@ import asyncio
 import logging
 import os
 from collections import defaultdict
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Coroutine, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
@@ -130,6 +130,13 @@ class RelaySession:
         """Stop the connector, then the proxy. Safe to call again or after a failed start."""
         connector, self._connector = self._connector, None
         runner, self._runner = self._runner, None
+        if connector is None and runner is None:
+            return
+        await _await_uninterruptible(self._close_resources(connector, runner))
+
+    async def _close_resources(
+        self, connector: asyncio.Task[None] | None, runner: web.AppRunner | None
+    ) -> None:
         if connector is not None:
             connector.cancel()
             await asyncio.gather(connector, return_exceptions=True)
@@ -150,7 +157,11 @@ class RelaySession:
 
     def _error(self, what: str) -> RelayError:
         connector = self._connector
-        cause = connector.exception() if connector is not None and connector.done() else None
+        cause = (
+            connector.exception()
+            if connector is not None and connector.done() and not connector.cancelled()
+            else None
+        )
         error = RelayError(
             f"Harbor relay connector for {self.key.harbor_server_url} {what}"
             + (f": {cause!r}" if cause is not None else "")
@@ -205,7 +216,9 @@ class _Entry:
     @property
     def broken(self) -> bool:
         """Whether startup failed or the connector stopped, so no new group should join."""
-        failed_to_start = self.started.done() and self.started.exception() is not None
+        failed_to_start = self.started.done() and (
+            self.started.cancelled() or self.started.exception() is not None
+        )
         return failed_to_start or self.session.disconnected
 
 
@@ -236,7 +249,25 @@ class RelayPool:
             if entry.users == 0:
                 if self._entries.get(key) is entry:
                     del self._entries[key]
-                await _close(entry)
+                await _await_uninterruptible(_close(entry))
+
+
+async def _await_uninterruptible(coro: Coroutine[Any, Any, None]) -> None:
+    """Run *coro* in a shielded task so caller cancellation cannot abort cleanup."""
+    task = asyncio.create_task(coro)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            cancelled = True
+    if cancelled:
+        if not task.cancelled():
+            task.exception()
+        raise asyncio.CancelledError
+    task.result()
 
 
 async def _close(entry: _Entry) -> None:
