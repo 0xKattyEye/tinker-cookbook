@@ -213,7 +213,8 @@ class ModalSandbox:
         dir_path = os.path.dirname(path)
         quoted_path = shlex.quote(path)
 
-        cmd = f"mkdir -p {shlex.quote(dir_path)} && cat > {quoted_path}"
+        cmd = f"mkdir -p {shlex.quote(dir_path)} && " if dir_path else ""
+        cmd += f"cat > {quoted_path}"
         if executable:
             cmd += f" && chmod +x {quoted_path}"
 
@@ -355,12 +356,21 @@ class ModalSandboxPool:
                 )
 
             if files:
-                await asyncio.gather(
+                file_items = list(files.items())
+                write_results = await asyncio.gather(
                     *(
                         sandbox.write_file(f"{workdir}/{filename}", content)
-                        for filename, content in files.items()
+                        for filename, content in file_items
                     )
                 )
+                for (filename, _), write_result in zip(file_items, write_results, strict=True):
+                    if write_result.exit_code != 0:
+                        detail = f": {write_result.stderr}" if write_result.stderr else ""
+                        return SandboxResult(
+                            stdout="",
+                            stderr=f"Failed to write file {filename} in {workdir}{detail}",
+                            exit_code=write_result.exit_code,
+                        )
             return await sandbox.run_command(
                 shlex.join(command), workdir=workdir, timeout=timeout or self._sandbox_timeout_secs
             )
