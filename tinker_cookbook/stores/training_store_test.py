@@ -452,6 +452,40 @@ class TestIncrementalReader:
         # Can still read after unpickle (lock recreated)
         restored.read()
 
+    def test_skips_non_dict_json_lines(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Non-object JSON values (primitives, arrays, null) are skipped without losing valid rows."""
+        storage = LocalStorage(tmp_path)
+        lines = [
+            json.dumps({"step": 0, "loss": 1.0}),
+            "123",
+            '"abc"',
+            '["x", "y"]',
+            "true",
+            "null",
+            "{malformed",
+            json.dumps({"step": 1, "acc": 0.9}),
+        ]
+        storage.write("metrics.jsonl", ("\n".join(lines) + "\n").encode())
+
+        reader = IncrementalReader(storage, "metrics.jsonl")
+        with caplog.at_level("WARNING", logger="tinker_cookbook.stores._incremental"):
+            first = reader.read()
+
+        assert first == [{"step": 0, "loss": 1.0}, {"step": 1, "acc": 0.9}]
+        assert reader.records == [{"step": 0, "loss": 1.0}, {"step": 1, "acc": 0.9}]
+        assert reader.total_read == 2
+        assert reader.known_keys == {"loss", "acc"}
+        assert len(caplog.records) == 6
+
+        # Offset advanced past the bad lines, so a second read is a no-op and later appends work.
+        assert reader.read() == []
+        storage.append("metrics.jsonl", (json.dumps({"step": 2, "loss": 0.4}) + "\n").encode())
+        assert reader.read() == [{"step": 2, "loss": 0.4}]
+        assert reader.total_read == 3
+        assert reader.known_keys == {"loss", "acc"}
+
 
 def test_truncate_metrics_drops_rows_from_resume_step(tmp_path: Path):
     store = TrainingRunStore(LocalStorage(tmp_path))

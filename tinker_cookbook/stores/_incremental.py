@@ -93,10 +93,18 @@ class IncrementalReader:
                 continue
             try:
                 record = json.loads(line)
-                new_records.append(record)
-                self._known_keys.update(k for k in record if k != "step")
             except json.JSONDecodeError:
                 logger.warning("Skipping malformed JSONL line: %s", line[:100])
+                continue
+            if not isinstance(record, dict):
+                logger.warning(
+                    "Skipping non-object JSONL line (got %s): %s",
+                    type(record).__name__,
+                    line[:100],
+                )
+                continue
+            new_records.append(record)
+            self._known_keys.update(k for k in record if k != "step")
 
         self._records.extend(new_records)
         self._total_read += len(new_records)
