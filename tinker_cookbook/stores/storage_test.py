@@ -348,3 +348,87 @@ class TestFsspecStorage:
         assert config is not None
         assert config["model"] == "test"
         assert len(store.read_metrics()) == 1
+
+    def test_list_dir_flat_object_store_returns_immediate_children_only(self) -> None:
+        """Flat object stores returning nested keys should only surface immediate children."""
+
+        class _FlatObjectFS:
+            protocol = "s3"
+
+            def __init__(self, keys: list[str]) -> None:
+                self._keys = sorted(keys)
+
+            def ls(self, path: str, detail: bool = True) -> list[dict[str, object]] | list[str]:
+                prefix = path.strip("/")
+                prefix_slash = f"{prefix}/" if prefix else ""
+                matches = [k for k in self._keys if k.startswith(prefix_slash)]
+                if not detail:
+                    return matches
+                return [
+                    {
+                        "name": k,
+                        "type": "directory" if k.endswith("/") else "file",
+                        "size": 0,
+                    }
+                    for k in matches
+                ]
+
+        fs = _FlatObjectFS(
+            [
+                "bucket/run1",
+                "bucket/run1/",
+                "bucket/run1/metrics.jsonl",
+                "bucket/run1/iteration_000000/",
+                "bucket/run1/iteration_000000/checkpoints.jsonl",
+                "bucket/run1/iteration_000000/sub/deep.json",
+                "bucket/run1_extra/unrelated.jsonl",
+            ]
+        )
+        s = FsspecStorage(fs, "bucket/run1")
+
+        assert s.list_dir("") == ["iteration_000000", "metrics.jsonl"]
+        assert s.list_dir("/") == ["iteration_000000", "metrics.jsonl"]
+        assert s.list_dir("iteration_000000") == ["checkpoints.jsonl", "sub"]
+        assert s.list_dir("iteration_000000/sub") == ["deep.json"]
+        assert s.list_dir("missing") == []
+
+    def test_list_dir_leading_slash_does_not_escape_staging_root(self) -> None:
+        """Leading slashes in list_dir normalize under the storage root, not the host filesystem."""
+        import fsspec
+
+        fs = fsspec.filesystem("memory")
+        fs.pipe_file("/bucket-leading-slash/top.txt", b"top")
+        fs.pipe_file("/bucket-leading-slash/dir/nested.txt", b"nested")
+        s = FsspecStorage(fs, "/bucket-leading-slash")
+
+        assert s.list_dir("/") == ["dir", "top.txt"]
+        assert s.list_dir("/dir") == ["nested.txt"]
+        assert s.list_dir("/etc") == []
+
+    def test_path_normalization_consistent_across_staged_and_cloud_ops(self) -> None:
+        """Equivalent paths with leading or redundant slashes share cloud keys and staging state."""
+        import fsspec
+
+        fs = fsspec.filesystem("memory")
+        fs.pipe_file("/bucket-path-norm/dir/sub/c.txt", b"c")
+        s = FsspecStorage(fs, "/bucket-path-norm")
+
+        assert s.url("/metrics.jsonl") == "memory:///bucket-path-norm/metrics.jsonl"
+        assert s._full("/dir//sub/c.txt") == "/bucket-path-norm/dir/sub/c.txt"
+
+        s.append("/logs/metrics.jsonl", b"line1\n")
+        assert s.exists("logs/metrics.jsonl")
+        assert s.read("logs/metrics.jsonl") == b"line1\n"
+        assert s.read("/logs//metrics.jsonl") == b"line1\n"
+        assert s.list_dir("") == ["dir", "logs"]
+        assert s.list_dir("/logs/") == ["metrics.jsonl"]
+
+        # Overwriting via write() with an unnormalized alias must invalidate the staged entry.
+        s.write("logs/metrics.jsonl", b"fresh")
+        assert s.read("/logs/metrics.jsonl") == b"fresh"
+
+        # Path traversal outside the staging directory is still rejected.
+        with pytest.raises(ValueError, match="escapes"):
+            s.append("../../escape.txt", b"nope")
+        with pytest.raises(ValueError, match="escapes"):
+            s.list_dir("../../etc")

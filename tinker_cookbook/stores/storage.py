@@ -393,13 +393,19 @@ class FsspecStorage:
         self._stage_dir = Path(tempfile.mkdtemp(prefix="fsspec_stage_"))
         self._staged: set[str] = set()
 
+    def _norm_path(self, path: str) -> str:
+        norm = storage_join(path)
+        return "" if norm == "." else norm
+
     def _full(self, path: str) -> str:
-        if not path:
+        norm = self._norm_path(path)
+        if not norm:
             return self._root
-        return f"{self._root}/{path}" if self._root else path
+        return f"{self._root}/{norm}" if self._root else norm
 
     def _stage_path(self, path: str) -> Path:
-        resolved = (self._stage_dir / path).resolve()
+        norm = self._norm_path(path)
+        resolved = (self._stage_dir / norm).resolve()
         if not resolved.is_relative_to(self._stage_dir.resolve()):
             raise ValueError(f"Path escapes staging directory: {path}")
         return resolved
@@ -412,20 +418,22 @@ class FsspecStorage:
 
     def read(self, path: str) -> bytes:
         """See :meth:`Storage.read`. Reads from local stage if available."""
-        if path in self._staged:
-            return self._stage_path(path).read_bytes()
-        return self._fs.cat_file(self._full(path))
+        norm = self._norm_path(path)
+        if norm in self._staged:
+            return self._stage_path(norm).read_bytes()
+        return self._fs.cat_file(self._full(norm))
 
     def write(self, path: str, data: bytes) -> None:
         """See :meth:`Storage.write`. Writes directly to cloud."""
-        full = self._full(path)
+        norm = self._norm_path(path)
+        full = self._full(norm)
         self._fs.mkdirs(posixpath.dirname(full), exist_ok=True)
         self._fs.pipe_file(full, data)
         # Cloud is now authoritative — remove from staging to avoid
         # redundant re-upload on flush and stale reads
-        if path in self._staged:
-            self._stage_path(path).unlink(missing_ok=True)
-            self._staged.discard(path)
+        if norm in self._staged:
+            self._stage_path(norm).unlink(missing_ok=True)
+            self._staged.discard(norm)
 
     def append(self, path: str, data: bytes) -> None:
         """See :meth:`Storage.append`.
@@ -435,35 +443,38 @@ class FsspecStorage:
         all subsequent appends are local. Call :meth:`flush` to upload
         staged data to cloud.
         """
-        if path not in self._staged:
+        norm = self._norm_path(path)
+        if norm not in self._staged:
             # First append: pull existing content from cloud
-            sp = self._stage_path(path)
+            sp = self._stage_path(norm)
             sp.parent.mkdir(parents=True, exist_ok=True)
             try:
-                existing = self._fs.cat_file(self._full(path))
+                existing = self._fs.cat_file(self._full(norm))
                 sp.write_bytes(existing)
             except FileNotFoundError:
                 pass  # File doesn't exist yet — will be created by append
-            self._staged.add(path)
-        with open(self._stage_path(path), "ab") as f:
+            self._staged.add(norm)
+        with open(self._stage_path(norm), "ab") as f:
             f.write(data)
 
     def exists(self, path: str) -> bool:
         """See :meth:`Storage.exists`."""
-        if path in self._staged:
-            return self._stage_path(path).exists()
-        return self._fs.exists(self._full(path))
+        norm = self._norm_path(path)
+        if norm in self._staged:
+            return self._stage_path(norm).exists()
+        return self._fs.exists(self._full(norm))
 
     def stat(self, path: str) -> StorageStat | None:
         """See :meth:`Storage.stat`."""
-        if path in self._staged:
-            sp = self._stage_path(path)
+        norm = self._norm_path(path)
+        if norm in self._staged:
+            sp = self._stage_path(norm)
             if not sp.exists():
                 return None
             st = sp.stat()
             return StorageStat(size=st.st_size, mtime=st.st_mtime)
         try:
-            info = self._fs.info(self._full(path))
+            info = self._fs.info(self._full(norm))
             return StorageStat(
                 size=info.get("size", 0),
                 mtime=_to_float_mtime(info.get("mtime") or info.get("LastModified") or 0.0),
@@ -473,11 +484,12 @@ class FsspecStorage:
 
     def read_range(self, path: str, offset: int, length: int | None = None) -> bytes:
         """See :meth:`Storage.read_range`."""
-        if path in self._staged:
-            with open(self._stage_path(path), "rb") as f:
+        norm = self._norm_path(path)
+        if norm in self._staged:
+            with open(self._stage_path(norm), "rb") as f:
                 f.seek(offset)
                 return f.read(length) if length is not None else f.read()
-        full = self._full(path)
+        full = self._full(norm)
         if length is not None:
             return self._fs.read_block(full, offset, length)
         with self._fs.open(full, "rb") as f:
@@ -486,28 +498,44 @@ class FsspecStorage:
 
     def list_dir(self, prefix: str) -> list[str]:
         """See :meth:`Storage.list_dir`. Returns immediate children names only."""
-        full = self._full(prefix)
+        norm_prefix = self._norm_path(prefix)
+        full = self._full(norm_prefix)
         try:
-            entries = self._fs.ls(full, detail=False)
+            entries = self._fs.ls(full, detail=True)
         except FileNotFoundError:
             entries = []
-        cloud_names = {
-            e.split("/")[-1] for e in entries if e != full and e.rstrip("/") != full.rstrip("/")
-        }
+        full_stripped = full.strip("/")
+        prefix_with_slash = f"{full_stripped}/" if full_stripped else ""
+        cloud_names: set[str] = set()
+        for entry in entries:
+            name = entry["name"]
+            if "://" in name:
+                name = name.split("://", 1)[1]
+            name_stripped = name.strip("/")
+            if prefix_with_slash:
+                if not name_stripped.startswith(prefix_with_slash):
+                    continue
+                rel = name_stripped[len(prefix_with_slash) :]
+            else:
+                rel = name_stripped
+            child = rel.split("/", 1)[0]
+            if child:
+                cloud_names.add(child)
         # Merge with staged files at this prefix level
-        stage_prefix = self._stage_dir / prefix if prefix else self._stage_dir
+        stage_prefix = self._stage_path(norm_prefix)
         if stage_prefix.is_dir():
             cloud_names.update(child.name for child in stage_prefix.iterdir())
         return sorted(cloud_names)
 
     def remove(self, path: str) -> None:
         """See :meth:`Storage.remove`."""
+        norm = self._norm_path(path)
         with contextlib.suppress(FileNotFoundError):
-            self._fs.rm_file(self._full(path))
+            self._fs.rm_file(self._full(norm))
         # Also remove from stage
-        if path in self._staged:
-            self._stage_path(path).unlink(missing_ok=True)
-            self._staged.discard(path)
+        if norm in self._staged:
+            self._stage_path(norm).unlink(missing_ok=True)
+            self._staged.discard(norm)
 
     def remove_dir(self, path: str) -> None:
         """See :meth:`Storage.remove_dir`."""
