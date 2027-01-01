@@ -245,6 +245,29 @@ class Test_InterleavedRLDataset:
         with pytest.raises(ValueError, match="positive"):
             _InterleavedRLDataset([src], [0.0], 1, 10)
 
+    @pytest.mark.parametrize(
+        "weights",
+        [
+            [float("nan"), 1.0],
+            [float("inf"), 1.0],
+            [float("-inf"), 1.0],
+        ],
+        ids=["nan", "pos-inf", "neg-inf"],
+    )
+    def test_validation_non_finite_weights(self, weights: list[float]):
+        """NaN and infinite weights raise ValueError."""
+        src_a = MockRLDataset("A", num_batches=10)
+        src_b = MockRLDataset("B", num_batches=10)
+        with pytest.raises(ValueError, match="finite and positive"):
+            _InterleavedRLDataset([src_a, src_b], weights, 1, 10)
+
+    @pytest.mark.parametrize("total_batches", [0, -1, -10])
+    def test_validation_non_positive_total_batches(self, total_batches: int):
+        """total_batches <= 0 raises ValueError."""
+        src = MockRLDataset("A", num_batches=10)
+        with pytest.raises(ValueError, match="total_batches must be >= 1"):
+            _InterleavedRLDataset([src], [1.0], 1, total_batches)
+
     def test_validation_empty_source_dataset(self):
         """Source with 0 batches raises ValueError."""
         with pytest.raises(ValueError, match="0 batches"):
@@ -566,3 +589,46 @@ class TestInterleavedRLDatasetBuilder:
         src = MockRLDataset("A", num_batches=10)
         with pytest.raises(ValueError, match="same length"):
             _InterleavedRLDataset([src], [0.5, 0.5], 1, 10)
+
+    @pytest.mark.parametrize(
+        "weights, groups_per_batch, total_batches, match",
+        [
+            ([1.0], 4, 5, "same length"),
+            ([0.5, 0.3, 0.2], 4, 5, "same length"),
+            ([float("nan"), 1.0], 4, 5, "finite and positive"),
+            ([0.5, 0.5], 0, 5, "groups_per_batch"),
+            ([0.5, 0.5], 4, 0, "total_batches"),
+        ],
+    )
+    def test_builder_validates_before_calling_sources(
+        self,
+        weights: list[float],
+        groups_per_batch: int,
+        total_batches: int,
+        match: str,
+    ):
+        """Invalid builder config fails fast with ValueError without calling source builders."""
+        import chz
+
+        called = False
+
+        @chz.chz
+        class CountingBuilder(RLDatasetBuilder):
+            async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
+                nonlocal called
+                called = True
+                return MockRLDataset("A", num_batches=10), None
+
+            def get_renderer(self) -> Renderer | None:
+                return None
+
+        builder = InterleavedRLDatasetBuilder(
+            sources=[CountingBuilder(), CountingBuilder()],
+            weights=weights,
+            groups_per_batch=groups_per_batch,
+            total_batches=total_batches,
+        )
+
+        with pytest.raises(ValueError, match=match):
+            asyncio.run(builder())
+        assert not called

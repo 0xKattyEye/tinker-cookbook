@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 from collections.abc import Sequence
 
@@ -33,6 +34,27 @@ from tinker_cookbook.rl.types import RLDataset, RLDatasetBuilder, RolloutLoop
 from tinker_cookbook.utils.misc_utils import safezip
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_interleaved_args(
+    num_sources: int,
+    weights: Sequence[float],
+    groups_per_batch: int,
+    total_batches: int | None,
+) -> None:
+    if num_sources != len(weights):
+        raise ValueError(
+            f"sources and weights must have the same length, "
+            f"got {num_sources} sources and {len(weights)} weights"
+        )
+    if num_sources == 0:
+        raise ValueError("At least one source is required")
+    if any(not math.isfinite(w) or w <= 0 for w in weights):
+        raise ValueError(f"All weights must be finite and positive, got {weights}")
+    if groups_per_batch < 1:
+        raise ValueError(f"groups_per_batch must be >= 1, got {groups_per_batch}")
+    if total_batches is not None and total_batches < 1:
+        raise ValueError(f"total_batches must be >= 1, got {total_batches}")
 
 
 class _InterleavedRLDataset(RLDataset):
@@ -78,17 +100,7 @@ class _InterleavedRLDataset(RLDataset):
         total_batches: int | None = None,
         seed: int = 0,
     ):
-        if len(sources) != len(weights):
-            raise ValueError(
-                f"sources and weights must have the same length, "
-                f"got {len(sources)} sources and {len(weights)} weights"
-            )
-        if not sources:
-            raise ValueError("At least one source is required")
-        if any(w <= 0 for w in weights):
-            raise ValueError(f"All weights must be positive, got {weights}")
-        if groups_per_batch < 1:
-            raise ValueError(f"groups_per_batch must be >= 1, got {groups_per_batch}")
+        _validate_interleaved_args(len(sources), weights, groups_per_batch, total_batches)
 
         self._sources = sources
         self._groups_per_batch = groups_per_batch
@@ -364,6 +376,9 @@ class InterleavedRLDatasetBuilder(RLDatasetBuilder):
             from individual sources are discarded — set up evaluation
             separately.
         """
+        _validate_interleaved_args(
+            len(self.sources), self.weights, self.groups_per_batch, self.total_batches
+        )
         results = await asyncio.gather(*(source() for source in self.sources))
 
         train_datasets: list[RLDataset] = []
