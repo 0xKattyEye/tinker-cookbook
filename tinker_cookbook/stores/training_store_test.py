@@ -411,6 +411,69 @@ class TestRunRegistry:
         store = registry2.get_eval_store()
         assert store is not None
 
+    def test_completed_status_detected_immediately_after_final_checkpoint(
+        self, tmp_path: Path
+    ) -> None:
+        """A run that just wrote its final checkpoint should be reported as completed."""
+        run_dir = tmp_path / "finished_run"
+        run_dir.mkdir()
+        (run_dir / "metrics.jsonl").write_text(json.dumps({"step": 10}) + "\n")
+        (run_dir / "checkpoints.jsonl").write_text(
+            json.dumps({"name": "final", "batch": 10, "final": True}) + "\n"
+        )
+
+        registry = RunRegistry([LocalStorage(tmp_path)])
+        runs = registry.get_runs()
+        assert len(runs) == 1
+        assert runs[0].status == "completed"
+
+    def test_resumed_run_with_non_final_checkpoint_after_final_reports_running(
+        self, tmp_path: Path
+    ) -> None:
+        """A resumed run with a newer non-final checkpoint should report running while active."""
+        run_dir = tmp_path / "resumed_run"
+        run_dir.mkdir()
+        (run_dir / "metrics.jsonl").write_text(json.dumps({"step": 20}) + "\n")
+        (run_dir / "checkpoints.jsonl").write_text(
+            json.dumps({"name": "final", "batch": 10, "final": True})
+            + "\n"
+            + json.dumps({"name": "000020", "batch": 20})
+            + "\n"
+        )
+
+        registry = RunRegistry([LocalStorage(tmp_path)])
+        runs = registry.get_runs()
+        assert len(runs) == 1
+        assert runs[0].status == "running"
+
+    def test_idle_and_completed_status_with_old_metrics(self, tmp_path: Path) -> None:
+        """Old metrics mtime (>120s) yields completed if final checkpoint exists, else idle."""
+        import os
+        import time
+
+        old_mtime = time.time() - 300
+
+        done_dir = tmp_path / "done_run"
+        done_dir.mkdir()
+        (done_dir / "metrics.jsonl").write_text(json.dumps({"step": 10}) + "\n")
+        (done_dir / "checkpoints.jsonl").write_text(
+            json.dumps({"name": "final", "batch": 10, "final": True}) + "\n"
+        )
+        os.utime(done_dir / "metrics.jsonl", (old_mtime, old_mtime))
+
+        stopped_dir = tmp_path / "stopped_run"
+        stopped_dir.mkdir()
+        (stopped_dir / "metrics.jsonl").write_text(json.dumps({"step": 5}) + "\n")
+        (stopped_dir / "checkpoints.jsonl").write_text(
+            json.dumps({"name": "000005", "batch": 5}) + "\n"
+        )
+        os.utime(stopped_dir / "metrics.jsonl", (old_mtime, old_mtime))
+
+        registry = RunRegistry([LocalStorage(tmp_path)])
+        by_id = {r.run_id: r.status for r in registry.get_runs()}
+        assert by_id["done_run"] == "completed"
+        assert by_id["stopped_run"] == "idle"
+
 
 class TestIncrementalReader:
     def test_concurrent_reads(self, tmp_path: Path) -> None:

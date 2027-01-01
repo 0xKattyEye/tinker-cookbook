@@ -181,10 +181,13 @@ def _detect_status(store: TrainingRunStore) -> tuple[Status, float | None]:
     stat = store.storage.stat(storage_join(store.prefix, "metrics.jsonl"))
     if stat is None:
         return "idle", None
+    checkpoints = store.read_checkpoints()
+    if checkpoints and checkpoints[-1].get("final"):
+        return "completed", stat.mtime
     age = time.time() - stat.mtime
     if age < _ACTIVE_THRESHOLD_SECONDS:
         return "running", stat.mtime
-    for ckpt in reversed(store.read_checkpoints()):
+    for ckpt in reversed(checkpoints):
         if ckpt.get("final"):
             return "completed", stat.mtime
     return "idle", stat.mtime
