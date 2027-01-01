@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 import tinker
+from tml_renderers import chat as tml_chat
+from tml_renderers.renderer import Renderer
 
 pytest.importorskip("inspect_ai")
 
@@ -397,3 +399,131 @@ def test_cut_off_reply_answers_with_its_text():
     )
 
     assert output.choices[0].message.text == "The capital is Paris, a city"
+    assert output.choices[0].stop_reason == "max_tokens"
+
+
+class _StubRenderer:
+    """Minimal renderer/parser double for testing InspectAPIFromTinkerSampling.generate()."""
+
+    def __init__(self, parsed_content: tml_chat.Content | None = None) -> None:
+        self._author = tml_chat.Author(tml_chat.AuthorKind.Model)
+        self._parsed_content = parsed_content or tml_chat.Text("ok")
+        self.tokenizer = SimpleNamespace(decode=lambda toks: "")
+
+    def render_for_completion(
+        self, messages: list[Message]
+    ) -> tuple[list[tml_chat.TokenSpan], "_StubRenderer"]:
+        return ([tml_chat.TokenSpan(span=tml_chat.EncodedTextTokenSpan(tokens=[1]))], self)
+
+    def stop(self) -> list[int]:
+        return [10]
+
+    def parse_tokens(self, tokens: object) -> list[tml_chat.Message]:
+        return [
+            tml_chat.Message(content=self._parsed_content, author=self._author),
+            tml_chat.Message(content=tml_chat.ModelEndSampling(), author=self._author),
+        ]
+
+
+@pytest.mark.parametrize("include_reasoning", [False, True])
+def test_generate_propagates_stop_reason_for_each_choice(include_reasoning: bool):
+    renderer = _StubRenderer(tml_chat.Text("42"))
+    sampling_client = SimpleNamespace(
+        sample=AsyncMock(
+            return_value=SimpleNamespace(
+                sequences=[
+                    SimpleNamespace(tokens=[1, 2], logprobs=None, stop_reason="stop"),
+                    SimpleNamespace(tokens=[1, 2, 3], logprobs=None, stop_reason="length"),
+                ]
+            )
+        )
+    )
+    api = InspectAPIFromTinkerSampling(
+        renderer=cast(Renderer, renderer),
+        model_name="test",
+        sampling_client=cast(tinker.SamplingClient, sampling_client),
+        include_reasoning=include_reasoning,
+    )
+
+    output = asyncio.run(
+        api.generate(
+            [InspectAIChatMessageUser(content="Compute 6 * 7")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(num_choices=2),
+        )
+    )
+
+    assert [choice.stop_reason for choice in output.choices] == ["stop", "max_tokens"]
+
+
+def test_generate_sets_tool_calls_stop_reason_unless_truncated():
+    invoke_tool = tml_chat.InvokeTool(
+        tml_chat.StructuredToolCall(
+            name="lookup",
+            args=[tml_chat.ToolArg(name="query", value='"GDP"')],
+            tool_call_id="call_1",
+        )
+    )
+    renderer = _StubRenderer(invoke_tool)
+    sampling_client = SimpleNamespace(
+        sample=AsyncMock(
+            return_value=SimpleNamespace(
+                sequences=[
+                    SimpleNamespace(tokens=[1], logprobs=None, stop_reason="stop"),
+                    SimpleNamespace(tokens=[1, 2], logprobs=None, stop_reason="length"),
+                ]
+            )
+        )
+    )
+    api = InspectAPIFromTinkerSampling(
+        renderer=cast(Renderer, renderer),
+        model_name="test",
+        sampling_client=cast(tinker.SamplingClient, sampling_client),
+    )
+
+    output = asyncio.run(
+        api.generate(
+            [InspectAIChatMessageUser(content="Look up GDP")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(num_choices=2),
+        )
+    )
+
+    assert [choice.stop_reason for choice in output.choices] == ["tool_calls", "max_tokens"]
+    assert output.choices[0].message.tool_calls is not None
+    assert output.choices[0].message.tool_calls[0].function == "lookup"
+    assert output.choices[0].message.tool_calls[0].arguments == {"query": "GDP"}
+
+
+def test_init_forwards_base_url_and_api_key_to_service_client(monkeypatch: pytest.MonkeyPatch):
+    captured: list[dict[str, object]] = []
+    fake_sampling_client = SimpleNamespace()
+
+    class _FakeServiceClient:
+        def __init__(self, **kwargs: object) -> None:
+            captured.append(kwargs)
+
+        def create_sampling_client(self, *, model_path: str) -> SimpleNamespace:
+            captured[-1]["model_path"] = model_path
+            return SimpleNamespace(result=lambda: fake_sampling_client)
+
+    monkeypatch.setattr(tinker, "ServiceClient", _FakeServiceClient)
+
+    api = InspectAPIFromTinkerSampling(
+        renderer=cast(Renderer, _StubRenderer()),
+        model_name="test",
+        model_path="tinker://test-run/weights/final",
+        base_url="https://custom.tinker.example",
+        api_key="test-key",
+    )
+
+    assert api.sampling_client is fake_sampling_client
+    assert captured == [
+        {
+            "base_url": "https://custom.tinker.example",
+            "api_key": "test-key",
+            "model_path": "tinker://test-run/weights/final",
+        }
+    ]

@@ -22,6 +22,7 @@ from inspect_ai.model import GenerateConfig as InspectAIGenerateConfig
 from inspect_ai.model import ModelAPI as InspectAIModelAPI
 from inspect_ai.model import ModelOutput as InspectAIModelOutput
 from inspect_ai.model import ModelUsage as InspectAIModelUsage
+from inspect_ai.model import StopReason as InspectAIStopReason
 from inspect_ai.model._registry import modelapi_register
 from inspect_ai.tool import ToolCall as InspectAIToolCall
 from inspect_ai.tool import ToolChoice as InspectAIToolChoice
@@ -270,6 +271,19 @@ def _message_to_inspect_content(
     return result
 
 
+def _to_inspect_stop_reason(
+    stop_reason: tinker.StopReason | None,
+    *,
+    has_tool_calls: bool,
+) -> InspectAIStopReason:
+    """Map a Tinker sampling stop reason to ``inspect_ai.model.StopReason``."""
+    if stop_reason == "length":
+        return "max_tokens"
+    if stop_reason == "stop" or stop_reason is None:
+        return "tool_calls" if has_tool_calls else "stop"
+    return "unknown"
+
+
 class InspectAPIFromTinkerSampling(InspectAIModelAPI):
     """
     A model API wrapper that adapts tinker sampling clients to the inspect API interface.
@@ -305,7 +319,7 @@ class InspectAPIFromTinkerSampling(InspectAIModelAPI):
         if sampling_client is not None:
             self.sampling_client = sampling_client
         elif model_path is not None:
-            service_client = tinker.ServiceClient(api_key=api_key)
+            service_client = tinker.ServiceClient(base_url=base_url, api_key=api_key)
             self.sampling_client = service_client.create_sampling_client(
                 model_path=model_path
             ).result()
@@ -366,30 +380,25 @@ class InspectAPIFromTinkerSampling(InspectAIModelAPI):
                 partial = finished_parts(self.renderer, r.tokens, e)
                 parsed_responses.append(partial or decoded_reply(self.renderer, r.tokens))
         _validate_required_tool_choice(parsed_responses, tool_choice)
-        if self.include_reasoning:
-            all_choices = [
+        all_choices: list[InspectAIModelOutputChoice] = []
+        for choice_index, (seq, r) in enumerate(
+            zip(sampled_token_sequences, parsed_responses, strict=True)
+        ):
+            tool_calls = _message_to_inspect_tool_calls(r, choice_index=choice_index)
+            stop_reason = _to_inspect_stop_reason(seq.stop_reason, has_tool_calls=bool(tool_calls))
+            content = (
+                _message_to_inspect_content(r) if self.include_reasoning else get_text_content(r)
+            )
+            all_choices.append(
                 InspectAIModelOutputChoice(
                     message=InspectAIChatMessageAssistant(
-                        content=_message_to_inspect_content(r),
+                        content=content,
                         model=self.model_name,
-                        tool_calls=_message_to_inspect_tool_calls(r, choice_index=choice_index),
+                        tool_calls=tool_calls,
                     ),
-                    stop_reason="stop",
+                    stop_reason=stop_reason,
                 )
-                for choice_index, r in enumerate(parsed_responses)
-            ]
-        else:
-            all_choices = [
-                InspectAIModelOutputChoice(
-                    message=InspectAIChatMessageAssistant(
-                        content=get_text_content(r),
-                        model=self.model_name,
-                        tool_calls=_message_to_inspect_tool_calls(r, choice_index=choice_index),
-                    ),
-                    stop_reason="stop",
-                )
-                for choice_index, r in enumerate(parsed_responses)
-            ]
+            )
         usage = get_model_usage(prompt.to_ints(), sampled_token_sequences)
 
         return InspectAIModelOutput(
