@@ -24,6 +24,7 @@ import html as html_module
 import inspect
 import json
 import os
+import sys
 import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -60,6 +61,15 @@ class Formatter(Protocol):
         return None
 
 
+_INDENT_CACHE: tuple[str, ...] = tuple("  " * i for i in range(32))
+
+
+def _indent_prefix(indent: int) -> str:
+    if indent < 32:
+        return _INDENT_CACHE[indent]
+    return "  " * indent
+
+
 @dataclass
 class Node:
     """Represents an HTML element in the logtree output.
@@ -81,6 +91,54 @@ class Node:
     # (e.g., conversation messages) without parsing raw HTML.
     data: dict[str, Any] | None = field(default=None, repr=False)
 
+    def _render_into(self, out: list[str], indent: int) -> None:
+        """Append formatted HTML fragments for this subtree into ``out``."""
+        prefix = _INDENT_CACHE[indent] if indent < 32 else "  " * indent
+        tag = self.tag
+        attrs = self.attrs
+        if not attrs:
+            open_tag = f"{prefix}<{tag}"
+        else:
+            escape = html_module.escape
+            attrs_str = "".join(f' {k}="{escape(v, quote=True)}"' for k, v in attrs.items())
+            open_tag = f"{prefix}<{tag}{attrs_str}"
+
+        children = self.children
+        n = len(children)
+        if n == 0:
+            out.append(f"{open_tag}></{tag}>\n")
+            return
+
+        if n == 1:
+            c0 = children[0]
+            if isinstance(c0, str):
+                out.append(f"{open_tag}>{c0}</{tag}>\n")
+                return
+            out.append(f"{open_tag}>\n")
+            if type(c0) is Node:
+                c0._render_into(out, indent + 1)
+            else:
+                out.append(c0.to_html(indent + 1))
+            out.append(f"{prefix}</{tag}>\n")
+            return
+
+        # Keep simple text-only nodes on one line to avoid extra rendered
+        # whitespace when CSS uses `white-space: pre-wrap` (e.g., lt-p).
+        if all(isinstance(child, str) for child in children):
+            out.append(f"{open_tag}>{''.join(cast(list[str], children))}</{tag}>\n")
+            return
+
+        out.append(f"{open_tag}>\n")
+        next_indent = indent + 1
+        for child in children:
+            if isinstance(child, str):
+                out.append(child)
+            elif type(child) is Node:
+                child._render_into(out, next_indent)
+            else:
+                out.append(child.to_html(next_indent))
+        out.append(f"{prefix}</{tag}>\n")
+
     def to_html(self, indent: int = 0) -> str:
         """Convert this node (and its children) to an indented HTML string.
 
@@ -90,28 +148,9 @@ class Node:
         Returns:
             str: HTML string with newlines and indentation.
         """
-        ind = "  " * indent
-        attrs_str = "".join(
-            f' {k}="{html_module.escape(v, quote=True)}"' for k, v in self.attrs.items()
-        )
-
-        if not self.children:
-            return f"{ind}<{self.tag}{attrs_str}></{self.tag}>\n"
-
-        # Keep simple text-only nodes on one line to avoid extra rendered
-        # whitespace when CSS uses `white-space: pre-wrap` (e.g., lt-p).
-        if all(isinstance(child, str) for child in self.children):
-            text = "".join(child for child in self.children if isinstance(child, str))
-            return f"{ind}<{self.tag}{attrs_str}>{text}</{self.tag}>\n"
-
-        lines = [f"{ind}<{self.tag}{attrs_str}>\n"]
-        for child in self.children:
-            if isinstance(child, str):
-                lines.append(child)
-            else:
-                lines.append(child.to_html(indent + 1))
-        lines.append(f"{ind}</{self.tag}>\n")
-        return "".join(lines)
+        out: list[str] = []
+        self._render_into(out, indent)
+        return "".join(out)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert node to a JSON-serializable dictionary.
@@ -119,19 +158,30 @@ class Node:
         When ``data`` is present, raw HTML string children are omitted from the
         JSON — consumers should use ``data`` instead.
         """
-        if self.data is not None:
-            children = [child.to_dict() for child in self.children if isinstance(child, Node)]
-        else:
-            children = [
-                child if isinstance(child, str) else child.to_dict() for child in self.children
+        raw_children = self.children
+        data = self.data
+        if data is not None:
+            children: list[Any] = [
+                child.to_dict() for child in raw_children if isinstance(child, Node)
             ]
+        else:
+            n = len(raw_children)
+            if n == 0:
+                children = []
+            elif n == 1:
+                c0 = raw_children[0]
+                children = [c0] if isinstance(c0, str) else [c0.to_dict()]
+            else:
+                children = [
+                    child if isinstance(child, str) else child.to_dict() for child in raw_children
+                ]
         d: dict[str, Any] = {
             "tag": self.tag,
-            "attrs": dict(self.attrs),
+            "attrs": self.attrs.copy(),
             "children": children,
         }
-        if self.data is not None:
-            d["data"] = self.data
+        if data is not None:
+            d["data"] = data
         return d
 
 
@@ -187,14 +237,21 @@ class Trace:
         Returns:
             str: HTML string for the document body.
         """
-        inner = self.root.to_html(indent=0)
+        out: list[str] = []
         if wrap_body:
-            return inner
+            self.root._render_into(out, 0)
         else:
-            # Return just the inner content
-            return "\n".join(
-                line for line in inner.split("\n") if "<body" not in line and "</body>" not in line
-            )
+            # Render root children directly without the <body> wrapper, avoiding
+            # string splitting and preserving any logged content containing
+            # literal "<body" or "</body>" substrings.
+            for child in self.root.children:
+                if isinstance(child, str):
+                    out.append(child)
+                elif type(child) is Node:
+                    child._render_into(out, 1)
+                else:
+                    out.append(child.to_html(1))
+        return "".join(out)
 
     def get_html(self) -> str:
         """Alias for ``body_html(wrap_body=True)``.
@@ -998,16 +1055,23 @@ def table(obj: Any, *, caption: str | None = None) -> None:
             _append(Node("div", {"class": "lt-table-caption"}, [html_module.escape(caption)]))
         return
 
-    # Try DataFrame — convert to records so the JSON tree gets structured
-    # Nodes (thead/tbody/tr/td) instead of a raw HTML string.
-    try:
-        import pandas as pd
-
-        if isinstance(obj, pd.DataFrame):
-            _table_from_list_of_dicts(obj.to_dict("records"), caption=caption)
+    # Try DataFrame without importing pandas unless pandas is already loaded
+    # (any pd.DataFrame instance implies pandas is in sys.modules).
+    pd_mod = sys.modules.get("pandas")
+    if pd_mod is not None:
+        df_cls = getattr(pd_mod, "DataFrame", None)
+        if df_cls is not None and isinstance(obj, df_cls):
+            _table_from_dataframe(obj, caption=caption)
             return
-    except ImportError:
-        pass
+    elif not isinstance(obj, list):
+        try:
+            import pandas as pd
+
+            if isinstance(obj, pd.DataFrame):
+                _table_from_dataframe(obj, caption=caption)
+                return
+        except ImportError:
+            pass
 
     # list[dict]
     if isinstance(obj, list) and obj and isinstance(obj[0], dict):
@@ -1095,17 +1159,65 @@ def table_from_dict_of_lists(
     _table_from_list_of_lists(rows, caption=caption, has_header=True)
 
 
+def _cell_text_escaped(value: Any, escape: Callable[[str], str]) -> str:
+    return escape(value) if type(value) is str else escape(str(value))
+
+
+def _table_from_dataframe(df: Any, *, caption: str | None = None) -> None:
+    """Build a structured HTML table directly from a pandas DataFrame."""
+    if len(df) == 0:
+        return
+
+    escape = html_module.escape
+    if caption:
+        _append(Node("div", {"class": "lt-table-caption"}, [escape(caption)]))
+
+    col_names = [str(c) for c in df.columns]
+    th_nodes: list[Node | str] = [Node("th", {}, [escape(c)]) for c in col_names]
+    thead = Node("thead", {}, [Node("tr", {}, th_nodes)])
+
+    col_data = [df.iloc[:, i].tolist() for i in range(len(col_names))]
+    tbody_children: list[Node | str] = []
+    tbody_append = tbody_children.append
+    for row_vals in zip(*col_data):
+        tr_children: list[Node | str] = [
+            Node("td", {}, [escape(v) if type(v) is str else escape(str(v))]) for v in row_vals
+        ]
+        tbody_append(Node("tr", {}, tr_children))
+
+    table_node = Node("table", {"class": "lt-table"}, [thead, Node("tbody", {}, tbody_children)])
+    _append(table_node)
+
+
 def _table_from_list_of_dicts(data: list[dict], *, caption: str | None = None) -> None:
     """Helper: create table from list of dicts."""
     if not data:
         return
 
-    keys = list(data[0].keys())
-    rows = [keys]
-    for item in data:
-        rows.append([str(item.get(k, "")) for k in keys])
+    escape = html_module.escape
+    if caption:
+        _append(Node("div", {"class": "lt-table-caption"}, [escape(caption)]))
 
-    _table_from_list_of_lists(rows, caption=caption, has_header=True)
+    keys = list(data[0].keys())
+    thead = Node(
+        "thead",
+        {},
+        [Node("tr", {}, [Node("th", {}, [escape(str(k))]) for k in keys])],
+    )
+
+    tbody_children: list[Node | str] = []
+    tbody_append = tbody_children.append
+    for item in data:
+        item_get = item.get
+        tr_children: list[Node | str] = []
+        tr_append = tr_children.append
+        for k in keys:
+            v = item_get(k, "")
+            tr_append(Node("td", {}, [escape(v) if type(v) is str else escape(str(v))]))
+        tbody_append(Node("tr", {}, tr_children))
+
+    table_node = Node("table", {"class": "lt-table"}, [thead, Node("tbody", {}, tbody_children)])
+    _append(table_node)
 
 
 def _table_from_list_of_lists(
@@ -1115,29 +1227,31 @@ def _table_from_list_of_lists(
     if not rows:
         return
 
+    escape = html_module.escape
     if caption:
-        _append(Node("div", {"class": "lt-table-caption"}, [html_module.escape(caption)]))
+        _append(Node("div", {"class": "lt-table-caption"}, [escape(caption)]))
 
-    table_node = Node("table", {"class": "lt-table"})
-
+    table_children: list[Node | str] = []
+    row_iter: Sequence[list[Any]] = rows
     if has_header:
-        thead = Node("thead")
-        tr = Node("tr")
-        for cell in rows[0]:
-            tr.children.append(Node("th", {}, [html_module.escape(str(cell))]))
-        thead.children.append(tr)
-        table_node.children.append(thead)
-        rows = rows[1:]
+        thead = Node(
+            "thead",
+            {},
+            [Node("tr", {}, [Node("th", {}, [_cell_text_escaped(c, escape)]) for c in rows[0]])],
+        )
+        table_children.append(thead)
+        row_iter = rows[1:]
 
-    tbody = Node("tbody")
-    for row in rows:
-        tr = Node("tr")
-        for cell in row:
-            tr.children.append(Node("td", {}, [html_module.escape(str(cell))]))
-        tbody.children.append(tr)
-    table_node.children.append(tbody)
+    tbody_children: list[Node | str] = []
+    tbody_append = tbody_children.append
+    for row in row_iter:
+        tr_children: list[Node | str] = [
+            Node("td", {}, [_cell_text_escaped(cell, escape)]) for cell in row
+        ]
+        tbody_append(Node("tr", {}, tr_children))
+    table_children.append(Node("tbody", {}, tbody_children))
 
-    _append(table_node)
+    _append(Node("table", {"class": "lt-table"}, table_children))
 
 
 # Public API: Export & theming
