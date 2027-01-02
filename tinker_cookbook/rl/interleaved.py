@@ -20,7 +20,10 @@ Example::
 
 from __future__ import annotations
 
+import array
 import asyncio
+import bisect
+import itertools
 import logging
 import random
 from collections.abc import Sequence
@@ -131,7 +134,7 @@ class _InterleavedRLDataset(RLDataset):
 
         self._total_batches = total_batches
 
-        self._schedule, source_counts = self._build_schedule()
+        self._packed_schedule, source_counts = self._build_schedule()
 
         logger.info(
             f"InterleavedRLDataset: {len(sources)} sources, "
@@ -148,6 +151,17 @@ class _InterleavedRLDataset(RLDataset):
                 f"{'cycles' if count > total_groups else 'partial'})"
             )
 
+    @property
+    def _schedule(self) -> list[list[tuple[int, int]]]:
+        """Unpacked view of the precomputed ``(source_idx, flat_group_idx)`` schedule."""
+        gpb = self._groups_per_batch
+        packed = self._packed_schedule
+        mask = 0xFFFFFFFF
+        return [
+            [(packed[k] >> 32, packed[k] & mask) for k in range(b * gpb, (b + 1) * gpb)]
+            for b in range(self._total_batches)
+        ]
+
     def _compute_natural_length(self) -> int:
         """Compute batches until the smallest source is exhausted.
 
@@ -161,79 +175,77 @@ class _InterleavedRLDataset(RLDataset):
             batches_per_source.append(int(total_groups / groups_per_step))
         return max(1, min(batches_per_source))
 
-    def _build_schedule(
-        self,
-    ) -> tuple[list[list[tuple[int, int]]], list[int]]:
+    def _build_schedule(self) -> tuple[array.array, list[int]]:
         """Precompute the deterministic assignment of groups to batches.
 
-        Source selection uses an RNG seeded with ``seed``. Each source visits
-        its groups in :func:`~tinker_cookbook.rl.dataset_utils.cycle_permutation`
-        order, keyed by ``(seed, source index, cycle)``, so the next pass sees
+        Source selection uses an RNG seeded with ``seed`` and precomputed
+        cumulative weights (matching ``random.Random.choices`` bit-for-bit
+        without per-draw prefix-sum allocations). Each source visits its groups
+        in :func:`~tinker_cookbook.rl.dataset_utils.cycle_permutation` order,
+        keyed by ``(seed, source index, cycle)``, so the next pass sees
         problems in a different order and the full schedule is reproducible
         from ``seed``.
 
         Returns:
-            schedule: List of batches, each a list of
-                ``(source_idx, flat_group_idx)`` pairs.
+            packed_schedule: Flat ``array('Q')`` of length
+                ``total_batches * groups_per_batch`` storing
+                ``(source_idx << 32) | flat_group_idx``.
             source_counts: Total groups assigned to each source.
         """
         rng = random.Random(self._seed)
+        rand = rng.random
         n_sources = len(self._sources)
+        cum_weights = list(itertools.accumulate(self._weights))
+        total_weight = cum_weights[-1] + 0.0
+        hi = n_sources - 1
+        bisect_right = bisect.bisect_right
+
+        seed_prefix = str(self._seed)
 
         def permutation(src_idx: int, cycle: int) -> Sequence[int]:
             return cycle_permutation(
-                self._source_total_groups[src_idx], f"{self._seed}:{src_idx}", cycle
+                self._source_total_groups[src_idx], f"{seed_prefix}:{src_idx}", cycle
             )
 
+        total_groups_per_source = self._source_total_groups
         cycles = [0] * n_sources
         permutations = [permutation(i, 0) for i in range(n_sources)]
         positions = [0] * n_sources
         source_counts = [0] * n_sources
-        schedule: list[list[tuple[int, int]]] = []
 
-        for _ in range(self._total_batches):
-            batch: list[tuple[int, int]] = []
-            for _ in range(self._groups_per_batch):
-                src_idx = rng.choices(range(n_sources), weights=self._weights, k=1)[0]
+        total_slots = self._total_batches * self._groups_per_batch
+        packed = array.array("Q", [0]) * total_slots
 
-                if positions[src_idx] >= self._source_total_groups[src_idx]:
-                    cycles[src_idx] += 1
-                    permutations[src_idx] = permutation(src_idx, cycles[src_idx])
-                    positions[src_idx] = 0
+        if n_sources == 1:
+            perm = permutations[0]
+            total_0 = total_groups_per_source[0]
+            pos = 0
+            cycle = 0
+            for idx in range(total_slots):
+                if pos >= total_0:
+                    cycle += 1
+                    perm = permutation(0, cycle)
+                    pos = 0
+                packed[idx] = perm[pos]
+                pos += 1
+            source_counts[0] = total_slots
+            return packed, source_counts
 
-                flat_idx = permutations[src_idx][positions[src_idx]]
-                batch.append((src_idx, flat_idx))
-                positions[src_idx] += 1
-                source_counts[src_idx] += 1
+        for idx in range(total_slots):
+            src_idx = bisect_right(cum_weights, rand() * total_weight, 0, hi)
 
-            schedule.append(batch)
+            pos = positions[src_idx]
+            if pos >= total_groups_per_source[src_idx]:
+                next_cycle = cycles[src_idx] + 1
+                cycles[src_idx] = next_cycle
+                permutations[src_idx] = permutation(src_idx, next_cycle)
+                pos = 0
 
-        return schedule, source_counts
+            packed[idx] = (src_idx << 32) | permutations[src_idx][pos]
+            positions[src_idx] = pos + 1
+            source_counts[src_idx] += 1
 
-    def _resolve_flat_idx(self, src_idx: int, flat_idx: int) -> RolloutLoop:
-        """Resolve a flat group index to the actual rollout loop.
-
-        Converts ``flat_idx`` to ``(batch_idx, within_batch_idx)`` via
-        integer division by the source's groups-per-batch, then fetches
-        the builder from the source dataset.
-
-        Raises:
-            IndexError: If a non-last source batch has fewer groups than
-                expected. All batches except the last must have the same
-                number of groups as batch 0.
-        """
-        gpb = self._source_groups_per_batch[src_idx]
-        batch_idx = flat_idx // gpb
-        within_idx = flat_idx % gpb
-        src_batch = self._sources[src_idx].get_batch(batch_idx)
-        if within_idx >= len(src_batch):
-            raise IndexError(
-                f"Source {src_idx} batch {batch_idx} has {len(src_batch)} groups, "
-                f"expected {gpb} (based on batch 0). "
-                f"InterleavedRLDataset requires all batches except the last to "
-                f"have the same number of groups as batch 0."
-            )
-        return src_batch[within_idx]
+        return packed, source_counts
 
     def get_batch(self, index: int) -> Sequence[RolloutLoop]:
         """Return a blended batch of rollout loops for the given step.
@@ -255,9 +267,30 @@ class _InterleavedRLDataset(RLDataset):
                 f"Batch index {index} out of range (total_batches={self._total_batches})"
             )
 
-        return [
-            self._resolve_flat_idx(src_idx, flat_idx) for src_idx, flat_idx in self._schedule[index]
-        ]
+        gpb = self._groups_per_batch
+        start = index * gpb
+        sources = self._sources
+        source_gpb = self._source_groups_per_batch
+        mask = 0xFFFFFFFF
+        batch: list[RolloutLoop] = []
+        append = batch.append
+
+        for entry in self._packed_schedule[start : start + gpb]:
+            src_idx = entry >> 32
+            flat_idx = entry & mask
+            g_per_b = source_gpb[src_idx]
+            batch_idx, within_idx = divmod(flat_idx, g_per_b)
+            src_batch = sources[src_idx].get_batch(batch_idx)
+            if within_idx >= len(src_batch):
+                raise IndexError(
+                    f"Source {src_idx} batch {batch_idx} has {len(src_batch)} groups, "
+                    f"expected {g_per_b} (based on batch 0). "
+                    f"InterleavedRLDataset requires all batches except the last to "
+                    f"have the same number of groups as batch 0."
+                )
+            append(src_batch[within_idx])
+
+        return batch
 
     def __len__(self) -> int:
         return self._total_batches
