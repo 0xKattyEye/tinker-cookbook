@@ -10,8 +10,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
-import numpy as np
-
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
@@ -73,13 +71,17 @@ def dict_mean(list_of_dicts: Sequence[Mapping[str, float | int | None]]) -> dict
     Returns:
         dict[str, float]: Dictionary mapping each key to its mean value.
     """
-    key2values: dict[str, list[float | int]] = {}
+    acc: dict[str, list[Any]] = {}
     for d in list_of_dicts:
         for k, v in d.items():
-            if v is None:
-                continue
-            key2values.setdefault(k, []).append(v)
-    return {k: float(np.mean(values)) for k, values in key2values.items() if values}
+            if v is not None:
+                try:
+                    pair = acc[k]
+                    pair[0] += v
+                    pair[1] += 1
+                except KeyError:
+                    acc[k] = [v, 1]
+    return {k: total / count for k, (total, count) in acc.items()}
 
 
 def all_same(xs: list[Any]) -> bool:
@@ -91,7 +93,9 @@ def all_same(xs: list[Any]) -> bool:
     Returns:
         bool: ``True`` if every element equals the first, or if the list is empty.
     """
-    return all(x == xs[0] for x in xs)
+    if not xs:
+        return True
+    return xs.count(xs[0]) == len(xs)
 
 
 def lookup_func(path_to_func: str, default_module: str | None = None):
@@ -147,13 +151,15 @@ def split_list(lst: Sequence[T], num_splits: int) -> list[list[T]]:
         >>> split_list([1, 2, 3, 4, 5], 3)
         [[1, 2], [3, 4], [5]]
     """
+    n = len(lst)
     if num_splits <= 0:
         raise ValueError(f"num_splits must be positive, got {num_splits}")
-    if num_splits > len(lst):
-        raise ValueError(f"Cannot split list of length {len(lst)} into {num_splits} parts")
+    if num_splits > n:
+        raise ValueError(f"Cannot split list of length {n} into {num_splits} parts")
 
-    edges = np.linspace(0, len(lst), num_splits + 1).astype(int)
-    return [list(lst[edges[i] : edges[i + 1]]) for i in range(num_splits)]
+    return [
+        list(lst[(i * n) // num_splits : ((i + 1) * n) // num_splits]) for i in range(num_splits)
+    ]
 
 
 def concat_lists(list_of_lists: list[list[Any]]) -> list[Any]:
